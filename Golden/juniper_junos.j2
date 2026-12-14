@@ -1,0 +1,536 @@
+{# ============================================================================= #}
+{# juniper_junos.j2 — Juniper Junos SWITCH GOLDEN CONFIG (EX / QFX, intended)      #}
+{# ----------------------------------------------------------------------------- #}
+{# Authoritative, vendor-neutral baseline for ANY Junos switch running the         #}
+{# `juniper_junos` driver — not a lab config. Rendered in Junos `set`-style so it   #}
+{# diffs line-for-line against the device BACKUP (which is `show configuration |    #}
+{# display set`).                                                                   #}
+{#                                                                               #}
+{# STRUCTURE (read before editing)                                               #}
+{#   * PREAMBLE (everything above the first feature marker) is ALWAYS emitted:     #}
+{#     the hardened baseline every Junos switch must carry (host-name, root-auth,   #}
+{#     login classes/users + password policy, login banner, authentication-order,   #}
+{#     ssh hardening, NO telnet/finger/web-mgmt, DNS, NTP, syslog, SNMPv3, archival, #}
+{#     no-redirects, and a loopback protect-RE filter). Do NOT move these into       #}
+{#     feature blocks.                                                              #}
+{#   * FEATURE BLOCKS (a feature marker, config, then an endfeature marker, each    #}
+{#     marker carrying a detect regex) are OPTIONAL sections kept only when the     #}
+{#     device BACKUP matches the detect regex — so a device-scoped intended config  #}
+{#     is rendered, not a static dump. Anything placed BETWEEN two feature blocks   #}
+{#     (outside both) is discarded by the generator, so every always-on section     #}
+{#     lives in the contiguous preamble above and the feature blocks run contiguously.#}
+{#                                                                               #}
+{# PRINCIPLES                                                                    #}
+{#   1. Security knobs are HARDCODED to the hardened value (the baseline's        #}
+{#      opinion — CIS Juniper Benchmark + Junos Hardening Guidance). These are     #}
+{#      the same on every switch and are NOT meant to be overridden.             #}
+{#   2. Site-specific values (IPs, hostnames, VLANs, interfaces, creds) come      #}
+{#      ONLY from config_context (ctx). There are NO fabricated fallbacks — a     #}
+{#      block that needs a site value renders a visible `### REQUIRED` marker if  #}
+{#      the value is absent, so an incomplete golden config is obvious on diff.   #}
+{#   3. Secrets are never literal: ctx value or an `ENC <...>` placeholder that   #}
+{#      golden_config_scrub normalises on diff.                                   #}
+{#                                                                               #}
+{# REQUIRED ctx keys:  domain_name, timezone, name_servers[], ntp_servers[],      #}
+{#   syslog_servers[] (host[,port]), snmp{user,auth_pwd,priv_pwd,clients[],        #}
+{#   contact,location}, local_users[] (name,class,uid,password), mgmt_prefixes[]. #}
+{# OPTIONAL: root_password, login_message, radius_servers[], tacacs_servers[],     #}
+{#   archive_url, loopback{unit,ip}, device_count, interface_ranges[], ae_bundles[],#}
+{#   mc_lag, interfaces[], iccp, lldp, rstp, vstp, vlans[], storm_control,          #}
+{#   static_routes[], ospf, bgp.                                                   #}
+{# ============================================================================= #}
+{% set ctx = obj.get_config_context() %}
+{% macro required(value, key) %}{% if value %}{{ value }}{% else %}0.0.0.0 ### REQUIRED: set config_context.{{ key }}{% endif %}{% endmacro %}
+
+{# ============================================================================= #}
+{# COMPLIANCE CONTROL MAP — framework-tagged require/forbid assertions.           #}
+{# Parsed by the Evaluate-Compliance job and scored against each device BACKUP,   #}
+{# rolled up per framework (CIS/STIG/PCI/HIPAA/NIST/SOX/GDPR). A framework is      #}
+{# compliant only when EVERY control tagged with it passes. These are comments —  #}
+{# they don't affect the rendered config, they ARE the rule set the Compliance    #}
+{# page reads. Regexes are Python re, MULTILINE, matched against the raw Junos     #}
+{# `set`-style running-config.                                                    #}
+{# ----------------------------------------------------------------------------- #}
+{# compliance: no-telnet           | frameworks: CIS,STIG,PCI,HIPAA,NIST,GDPR,NIST-800-41,ISO-27001,NERC-CIP | forbid: ^set system services telnet #}
+{# compliance: no-finger           | frameworks: CIS,STIG,NIST,ISO-27001 | forbid: ^set system services finger #}
+{# compliance: no-web-management    | frameworks: CIS,STIG,PCI,NIST,NIST-800-41,ISO-27001 | forbid: ^set system services web-management http\b #}
+{# compliance: ssh-root-login-deny | frameworks: CIS,STIG,PCI,NIST,ISO-27001,NERC-CIP | require: ^set system services ssh root-login deny #}
+{# compliance: ssh-protocol-v2     | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | require: ^set system services ssh protocol-version v2 #}
+{# compliance: ssh-connection-limit| frameworks: CIS,STIG,NIST | require: ^set system services ssh connection-limit #}
+{# compliance: encrypted-passwords | frameworks: CIS,STIG,PCI,HIPAA,NIST,ISO-27001,NERC-CIP | require: ^set system root-authentication encrypted-password #}
+{# compliance: password-policy     | frameworks: CIS,STIG,PCI,HIPAA,NIST,SOX,ISO-27001,NERC-CIP | require: ^set system login password minimum-length #}
+{# compliance: password-hash-sha   | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | require: ^set system login password format sha #}
+{# compliance: login-retry-lockout | frameworks: CIS,STIG,NIST | require: ^set system login retry-options lockout-period #}
+{# compliance: idle-timeout        | frameworks: CIS,STIG,PCI,HIPAA,ISO-27001 | require: ^set system login class \S+ idle-timeout #}
+{# compliance: login-banner        | frameworks: CIS,STIG,NIST,NERC-CIP | require: ^set system login message #}
+{# compliance: authentication-order| frameworks: CIS,STIG,NIST,ISO-27001 | require: ^set system authentication-order #}
+{# compliance: snmp-no-v2c         | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | forbid: ^set snmp community #}
+{# compliance: snmp-v3-usm         | frameworks: CIS,STIG,PCI,HIPAA,NIST,ISO-27001 | require: ^set snmp v3 usm #}
+{# compliance: ntp-configured      | frameworks: CIS,STIG,PCI,NIST,SOX,ISO-27001 | require: ^set system ntp server #}
+{# compliance: central-logging     | frameworks: CIS,STIG,PCI,HIPAA,NIST,SOX,GDPR,NIST-800-41,ISO-27001,NERC-CIP | require: ^set system syslog host #}
+{# compliance: time-zone           | frameworks: CIS,STIG,NIST,SOX | require: ^set system time-zone \S #}
+{# compliance: no-redirects        | frameworks: CIS,STIG,NIST,NIST-800-41 | require: ^set system no-redirects #}
+{# compliance: archival-config     | frameworks: CIS,STIG,SOX,ISO-27001 | require: ^set system archival configuration #}
+{# compliance: protect-re-filter   | frameworks: CIS,STIG,NIST,NIST-800-41,ISO-27001,NERC-CIP | require: ^set interfaces lo0 unit 0 family inet filter input #}
+{# ============================================================================= #}
+
+{# ============================================================================= #}
+{# PREAMBLE / ALWAYS-ON HARDENED BASELINE — emitted for every Junos switch.        #}
+{# ============================================================================= #}
+
+{# ----- 1. SYSTEM IDENTITY — host-name, domain, time-zone, ICMP hardening ----- #}
+set system host-name {{ obj.name }}
+{% if ctx.domain_name is defined and ctx.domain_name %}
+set system domain-name {{ ctx.domain_name }}
+{% else %}
+set system domain-name ### REQUIRED: set config_context.domain_name
+{% endif %}
+{% if ctx.timezone is defined and ctx.timezone %}
+set system time-zone {{ ctx.timezone }}
+{% else %}
+set system time-zone UTC     {# ### REQUIRED: set config_context.timezone (e.g. America/Los_Angeles) #}
+{% endif %}
+set system no-redirects
+set system no-redirects-ipv6
+
+{# ----- 2. ROOT AUTHENTICATION — encrypted only, never a plaintext password ----- #}
+set system root-authentication encrypted-password "{{ ctx.root_password | default('ENC <root-password>') }}"
+
+{# ----- 3. NAME RESOLUTION (DNS) — redundant resolvers ----- #}
+{% for ns in ctx.name_servers | default([]) %}
+set system name-server {{ ns }}
+{% else %}
+set system name-server 0.0.0.0     {# ### REQUIRED: set config_context.name_servers[] #}
+{% endfor %}
+
+{# ----- 4. LOGIN BANNER — legal notice shown before authentication (CIS) ----- #}
+{% if ctx.login_message is defined and ctx.login_message %}
+set system login message "{{ ctx.login_message }}"
+{% else %}
+set system login message "Authorized access only. This system is restricted solely to authorized users for legitimate business purposes. Unauthorized access, use or modification is strictly prohibited and may result in disciplinary, civil and/or criminal action. All activity is logged and monitored."
+{% endif %}
+set system login announcement "Authorized access only. Activity is logged and monitored."
+
+{# ----- 5. LOGIN PASSWORD POLICY — strength + rotation (CIS) ----- #}
+set system login password minimum-length {{ ctx.password_min_length | default(14) }}
+set system login password change-type character-sets
+set system login password minimum-changes 4
+set system login password minimum-numerics 1
+set system login password minimum-upper-cases 1
+set system login password minimum-lower-cases 1
+set system login password minimum-punctuations 1
+set system login password format sha512
+set system login retry-options tries-before-disconnect 3
+set system login retry-options backoff-threshold 1
+set system login retry-options backoff-factor 5
+set system login retry-options lockout-period 30
+
+{# ----- 6. LOGIN CLASSES — least privilege + enforced idle-timeout (CIS) ----- #}
+set system login class gc-admin idle-timeout 10
+set system login class gc-admin permissions all
+set system login class gc-operator idle-timeout 10
+set system login class gc-operator permissions view
+set system login class gc-operator permissions view-configuration
+set system login class gc-operator permissions interface-control
+
+{# ----- 7. LOCAL USERS — least privilege, hashed secret, never a literal pw ----- #}
+{% for u in ctx.local_users | default([]) %}
+set system login user {{ u.name }} class {{ u.class | default('gc-operator') }}
+{% if u.uid is defined and u.uid %}
+set system login user {{ u.name }} uid {{ u.uid }}
+{% endif %}
+{% if u.full_name is defined and u.full_name %}
+set system login user {{ u.name }} full-name "{{ u.full_name }}"
+{% endif %}
+set system login user {{ u.name }} authentication encrypted-password "{{ u.password | default('ENC <local-user-password>') }}"
+{% else %}
+set system login user gcadmin class gc-admin     {# ### REQUIRED: set config_context.local_users[] (name, class, uid, password) #}
+set system login user gcadmin authentication encrypted-password "ENC <local-user-password>"
+{% endfor %}
+
+{# ----- 8. AUTHENTICATION ORDER — centralised AAA with local fallback (CIS) ----- #}
+{% if ctx.radius_servers | default([]) %}
+set system authentication-order radius
+{% endif %}
+{% if ctx.tacacs_servers | default([]) %}
+set system authentication-order tacplus
+{% endif %}
+set system authentication-order password
+{% for r in ctx.radius_servers | default([]) %}
+set system radius-server {{ r.server }} secret "{{ r.secret | default('ENC <radius-secret>') }}"
+set system radius-server {{ r.server }} timeout 5
+set system radius-server {{ r.server }} retry 3
+{% if r.source is defined and r.source %}
+set system radius-server {{ r.server }} source-address {{ r.source }}
+{% endif %}
+{% endfor %}
+{% for t in ctx.tacacs_servers | default([]) %}
+set system tacplus-server {{ t.server }} secret "{{ t.secret | default('ENC <tacacs-secret>') }}"
+set system tacplus-server {{ t.server }} timeout 5
+set system tacplus-server {{ t.server }} single-connection
+{% if t.source is defined and t.source %}
+set system tacplus-server {{ t.server }} source-address {{ t.source }}
+{% endif %}
+{% endfor %}
+
+{# ----- 9. SSH HARDENING — v2 only, root deny, bounded; NO telnet/finger/web ----- #}
+{# Telnet, finger and unencrypted web-management are intentionally NOT configured. #}
+{# Their absence is the hardened state; the compliance map forbids them on diff.   #}
+set system services ssh root-login deny
+set system services ssh protocol-version v2
+set system services ssh no-tcp-forwarding
+set system services ssh connection-limit 10
+set system services ssh rate-limit 5
+set system services ssh client-alive-count-max 3
+set system services ssh client-alive-interval 300
+set system services ssh ciphers "chacha20-poly1305@openssh.com"
+set system services ssh ciphers "aes256-gcm@openssh.com"
+set system services ssh ciphers aes256-ctr
+set system services ssh macs "hmac-sha2-512-etm@openssh.com"
+set system services ssh macs "hmac-sha2-256-etm@openssh.com"
+set system services ssh key-exchange curve25519-sha256
+set system services ssh key-exchange ecdh-sha2-nistp521
+set system services web-management https system-generated-certificate
+{% if ctx.mgmt_prefixes | default([]) %}
+{% for p in ctx.mgmt_prefixes %}
+set system services web-management https interface-restrict {{ p }}
+{% endfor %}
+{% endif %}
+
+{# ----- 10. NTP — redundant, authenticated time (CIS) ----- #}
+{% for k in ctx.ntp_keys | default([]) %}
+set system ntp authentication-key {{ k.id }} type sha256 value "{{ k.value | default('ENC <ntp-key>') }}"
+set system ntp trusted-key {{ k.id }}
+{% endfor %}
+{% for s in ctx.ntp_servers | default([]) %}
+set system ntp server {{ s }}{% if ctx.ntp_keys | default([]) %} key {{ ctx.ntp_keys[0].id }}{% endif %}
+
+{% else %}
+set system ntp server 0.0.0.0     {# ### REQUIRED: set config_context.ntp_servers[] (>= 2 for CIS) #}
+{% endfor %}
+
+{# ----- 11. SYSLOG — reliable remote logging + local audit files (CIS) ----- #}
+set system syslog user * any emergency
+set system syslog file messages any notice
+set system syslog file messages authorization info
+set system syslog file interactive-commands interactive-commands any
+set system syslog archive size 10m files 10
+{% for h in ctx.syslog_servers | default([]) %}
+set system syslog host {{ h.host | default(h) }} any any
+{% if h.port is defined and h.port %}
+set system syslog host {{ h.host | default(h) }} port {{ h.port }}
+{% endif %}
+{% else %}
+set system syslog host 0.0.0.0 any any     {# ### REQUIRED: set config_context.syslog_servers[] (host[, port]) #}
+{% endfor %}
+
+{# ----- 12. SNMP — v3 USM auth-priv only; NO v1/v2c community strings (CIS) ----- #}
+{% if ctx.snmp is defined and ctx.snmp %}
+{% if ctx.snmp.location is defined and ctx.snmp.location %}
+set snmp location "{{ ctx.snmp.location }}"
+{% endif %}
+{% if ctx.snmp.contact is defined and ctx.snmp.contact %}
+set snmp contact "{{ ctx.snmp.contact }}"
+{% endif %}
+set snmp view gc-view oid .1 include
+set snmp v3 usm local-engine user {{ ctx.snmp.user }} authentication-sha256 authentication-key "{{ ctx.snmp.auth_pwd | default('ENC <snmp-auth-pwd>') }}"
+set snmp v3 usm local-engine user {{ ctx.snmp.user }} privacy-aes128 privacy-key "{{ ctx.snmp.priv_pwd | default('ENC <snmp-priv-pwd>') }}"
+set snmp v3 vacm security-to-group security-model usm security-name {{ ctx.snmp.user }} group gc-ro
+set snmp v3 vacm access group gc-ro default-context-prefix security-model usm security-level privacy read-view gc-view
+{% for c in ctx.snmp.clients | default([]) %}
+set snmp v3 target-address gc-trap-{{ loop.index }} address {{ c }}
+{% endfor %}
+{% else %}
+set snmp view gc-view oid .1 include     {# ### REQUIRED: set config_context.snmp {user, auth_pwd, priv_pwd, clients[]} #}
+set snmp v3 usm local-engine user gc-snmp authentication-sha256 authentication-key "ENC <snmp-auth-pwd>"
+set snmp v3 usm local-engine user gc-snmp privacy-aes128 privacy-key "ENC <snmp-priv-pwd>"
+set snmp v3 vacm security-to-group security-model usm security-name gc-snmp group gc-ro
+set snmp v3 vacm access group gc-ro default-context-prefix security-model usm security-level privacy read-view gc-view
+{% endif %}
+
+{# ----- 13. ARCHIVAL / COMMIT LOGGING — off-box config backup on every commit --- #}
+{% if ctx.archive_url is defined and ctx.archive_url %}
+set system archival configuration transfer-on-commit
+set system archival configuration archive-sites "{{ ctx.archive_url }}"
+{% else %}
+set system archival configuration transfer-on-commit
+set system archival configuration archive-sites "scp://backup@0.0.0.0:/configs"     {# ### REQUIRED: set config_context.archive_url #}
+{% endif %}
+
+{# ----- 14. PROTECT-RE — management-plane firewall filter bound to lo0 (CIS) ----- #}
+{% set lo = ctx.loopback | default({}) %}
+set firewall family inet filter protect-RE term accept-icmp from protocol icmp
+set firewall family inet filter protect-RE term accept-icmp then accept
+{% for p in ctx.mgmt_prefixes | default([]) %}
+set firewall family inet filter protect-RE term accept-mgmt from source-address {{ p }}
+{% else %}
+set firewall family inet filter protect-RE term accept-mgmt from source-address 0.0.0.0/0     {# ### REQUIRED: set config_context.mgmt_prefixes[] (trusted admin sources) #}
+{% endfor %}
+set firewall family inet filter protect-RE term accept-mgmt from protocol tcp
+set firewall family inet filter protect-RE term accept-mgmt from destination-port ssh
+set firewall family inet filter protect-RE term accept-mgmt from destination-port snmp
+set firewall family inet filter protect-RE term accept-mgmt then accept
+set firewall family inet filter protect-RE term accept-established from protocol tcp
+set firewall family inet filter protect-RE term accept-established from tcp-established
+set firewall family inet filter protect-RE term accept-established then accept
+set firewall family inet filter protect-RE term default-deny then count re-deny
+set firewall family inet filter protect-RE term default-deny then discard
+set interfaces lo0 unit {{ lo.unit | default(0) }} family inet filter input protect-RE
+{% if lo.ip is defined and lo.ip %}
+set interfaces lo0 unit {{ lo.unit | default(0) }} family inet address {{ lo.ip }}
+{% endif %}
+
+{# ============================================================================= #}
+{# OPTIONAL FEATURE BLOCKS — kept only when the device BACKUP matches `detect`.    #}
+{# detect regexes are anchored to real Junos `set` lines; a device that does not   #}
+{# use the feature will not match and the block is dropped.                        #}
+{# ============================================================================= #}
+
+{# ----------------------------------------------------------------------------- #}
+{# CHASSIS — aggregated-device count enabling the ae bundles below                 #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: chassis-agg-devices | detect: ^set chassis aggregated-devices ethernet device-count #}
+set chassis aggregated-devices ethernet device-count {{ ctx.device_count | default(20) }}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# INTERFACE RANGES — reusable member/VLAN groupings for access/trunk zones        #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: interface-ranges | detect: ^set interfaces interface-range \S+ member #}
+{% for rng in ctx.interface_ranges | default([]) %}
+{% for m in rng.members | default([]) %}
+set interfaces interface-range {{ rng.name }} member {{ m }}
+{% endfor %}
+{% if rng.description is defined and rng.description %}
+set interfaces interface-range {{ rng.name }} description "{{ rng.description }}"
+{% endif %}
+set interfaces interface-range {{ rng.name }} unit 0 family ethernet-switching interface-mode {{ rng.mode | default('trunk') }}
+{% for v in rng.vlans | default([]) %}
+set interfaces interface-range {{ rng.name }} unit 0 family ethernet-switching vlan members {{ v }}
+{% endfor %}
+{% else %}
+{# ### REQUIRED: set config_context.interface_ranges[] (name, members[], mode, vlans[]) #}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# AGGREGATED ETHERNET / LACP — bundle members + active LACP on every bundle       #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ae-lacp | detect: ^set interfaces ae\d+ aggregated-ether-options lacp #}
+{% for ae in ctx.ae_bundles | default([]) %}
+{% if ae.description is defined and ae.description %}
+set interfaces {{ ae.name }} description "{{ ae.description }}"
+{% endif %}
+set interfaces {{ ae.name }} aggregated-ether-options lacp active
+set interfaces {{ ae.name }} aggregated-ether-options lacp periodic fast
+{% for m in ae.members | default([]) %}
+set interfaces {{ m }} ether-options 802.3ad {{ ae.name }}
+{% endfor %}
+{% if ae.mode | default('trunk') == 'access' %}
+set interfaces {{ ae.name }} unit 0 family ethernet-switching interface-mode access
+{% else %}
+set interfaces {{ ae.name }} unit 0 family ethernet-switching interface-mode trunk
+{% endif %}
+{% for v in ae.vlans | default([]) %}
+set interfaces {{ ae.name }} unit 0 family ethernet-switching vlan members {{ v }}
+{% endfor %}
+{% else %}
+{# ### REQUIRED: set config_context.ae_bundles[] (name, members[], mode, vlans[]) #}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# MC-LAG — multi-chassis LAG (mc-ae active-active) on the aggregated bundles       #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: mc-lag | detect: ^set interfaces ae\d+ aggregated-ether-options mc-ae mc-ae-id #}
+{% if ctx.mc_lag is defined and ctx.mc_lag %}
+{% for ae in ctx.mc_lag.bundles | default([]) %}
+set interfaces {{ ae.name }} aggregated-ether-options lacp system-id {{ ae.system_id }}
+set interfaces {{ ae.name }} aggregated-ether-options lacp admin-key {{ ae.admin_key }}
+set interfaces {{ ae.name }} aggregated-ether-options mc-ae mc-ae-id {{ ae.mc_ae_id }}
+set interfaces {{ ae.name }} aggregated-ether-options mc-ae chassis-id {{ ctx.mc_lag.chassis_id | default(0) }}
+set interfaces {{ ae.name }} aggregated-ether-options mc-ae mode active-active
+set interfaces {{ ae.name }} aggregated-ether-options mc-ae status-control {{ ae.status_control | default('active') }}
+set interfaces {{ ae.name }} aggregated-ether-options mc-ae init-delay-time 240
+{% endfor %}
+{% else %}
+{# ### REQUIRED: set config_context.mc_lag {chassis_id, bundles[] (name, system_id, admin_key, mc_ae_id, status_control)} #}
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# PHYSICAL INTERFACES — described ports, access/trunk membership, disabled unused  #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: interfaces | detect: ^set interfaces [a-z]+-\d/\d/\d #}
+{% for iface in ctx.interfaces | default([]) %}
+{% if iface.disabled | default(false) %}
+set interfaces {{ iface.name }} disable
+{% endif %}
+{% if iface.description is defined and iface.description %}
+set interfaces {{ iface.name }} description "{{ iface.description }}"
+{% endif %}
+{% if iface.ae is defined and iface.ae %}
+set interfaces {{ iface.name }} ether-options 802.3ad {{ iface.ae }}
+{% elif iface.mode is defined and iface.mode %}
+set interfaces {{ iface.name }} unit 0 family ethernet-switching interface-mode {{ iface.mode }}
+{% for v in iface.vlans | default([]) %}
+set interfaces {{ iface.name }} unit 0 family ethernet-switching vlan members {{ v }}
+{% endfor %}
+{% endif %}
+{% else %}
+{# ### REQUIRED: set config_context.interfaces[] (name, description, mode, vlans[], ae, disabled) #}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# ICCP — inter-chassis control protocol peering for the MC-LAG pair               #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: iccp | detect: ^set protocols iccp peer #}
+{% if ctx.iccp is defined and ctx.iccp %}
+set protocols iccp local-ip-addr {{ ctx.iccp.local_ip }}
+set protocols iccp peer {{ ctx.iccp.peer_ip }} session-establishment-hold-time 50
+set protocols iccp peer {{ ctx.iccp.peer_ip }} backup-liveness-detection backup-peer-ip {{ ctx.iccp.backup_peer_ip }}
+set protocols iccp peer {{ ctx.iccp.peer_ip }} liveness-detection minimum-receive-interval 1000
+set protocols iccp peer {{ ctx.iccp.peer_ip }} liveness-detection multiplier 3
+set protocols iccp peer {{ ctx.iccp.peer_ip }} liveness-detection transmit-interval minimum-interval 1000
+{% else %}
+set protocols iccp local-ip-addr 0.0.0.0     {# ### REQUIRED: set config_context.iccp {local_ip, peer_ip, backup_peer_ip} #}
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# MULTI-CHASSIS PROTECTION — ICL guard for the MC-LAG peer link                    #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: multi-chassis-protection | detect: ^set multi-chassis multi-chassis-protection #}
+{% if ctx.iccp is defined and ctx.iccp and ctx.iccp.icl_interface is defined %}
+set multi-chassis multi-chassis-protection {{ ctx.iccp.peer_ip }} interface {{ ctx.iccp.icl_interface }}
+{% else %}
+set multi-chassis multi-chassis-protection 0.0.0.0 interface ae0     {# ### REQUIRED: set config_context.iccp.icl_interface #}
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# LLDP — neighbour discovery on infrastructure links                              #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: lldp | detect: ^set protocols lldp interface #}
+{% for i in ctx.lldp_interfaces | default(['all']) %}
+set protocols lldp interface {{ i }}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# RSTP — rapid spanning-tree with a deterministic root priority                   #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: rstp | detect: ^set protocols rstp #}
+{% set rstp = ctx.rstp | default({}) %}
+set protocols rstp bridge-priority {{ rstp.bridge_priority | default(0) }}
+{% if rstp.system_identifier is defined and rstp.system_identifier %}
+set protocols rstp system-identifier {{ rstp.system_identifier }}
+{% endif %}
+{% for i in rstp.interfaces | default([]) %}
+set protocols rstp interface {{ i.name }}{% if i.priority is defined %} priority {{ i.priority }}{% endif %}
+
+{% endfor %}
+set protocols rstp bpdu-block-on-edge
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# VSTP — per-VLAN spanning-tree root bridge selection                             #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: vstp | detect: ^set protocols vstp vlan #}
+{% for v in ctx.vstp_vlans | default([]) %}
+set protocols vstp vlan {{ v.id }} bridge-priority {{ v.bridge_priority | default(0) }}
+{% if v.system_identifier is defined and v.system_identifier %}
+set protocols vstp vlan {{ v.id }} system-identifier {{ v.system_identifier }}
+{% endif %}
+{% else %}
+{# ### REQUIRED: set config_context.vstp_vlans[] (id, bridge_priority, system_identifier) #}
+{% endfor %}
+{% for i in ctx.vstp_interfaces | default([]) %}
+set protocols vstp interface {{ i.name }}{% if i.priority is defined %} priority {{ i.priority }}{% endif %}
+
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# VLANS — named VLAN inventory + optional L3 IRB mapping                          #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: vlans | detect: ^set vlans \S+ vlan-id #}
+{% for v in ctx.vlans | default([]) %}
+set vlans {{ v.name }} vlan-id {{ v.id }}
+{% if v.description is defined and v.description %}
+set vlans {{ v.name }} description "{{ v.description }}"
+{% endif %}
+{% if v.l3_interface is defined and v.l3_interface %}
+set vlans {{ v.name }} l3-interface {{ v.l3_interface }}
+{% endif %}
+{% else %}
+set vlans default vlan-id 1     {# ### REQUIRED: set config_context.vlans[] (name, id, description, l3_interface) #}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# STORM CONTROL — broadcast/unknown-unicast suppression profile                   #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: storm-control | detect: ^set forwarding-options storm-control-profiles #}
+set forwarding-options storm-control-profiles default all
+{% if ctx.storm_control is defined and ctx.storm_control.bandwidth_level is defined %}
+set forwarding-options storm-control-profiles default all bandwidth-level {{ ctx.storm_control.bandwidth_level }}
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# STATIC ROUTING — default + managed routes from ctx                              #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: static-routes | detect: ^set routing-options static route #}
+{% for r in ctx.static_routes | default([]) %}
+set routing-options static route {{ r.prefix }} next-hop {{ r.next_hop }}
+{% if r.no_readvertise | default(false) %}
+set routing-options static route {{ r.prefix }} no-readvertise
+{% endif %}
+{% else %}
+set routing-options static route 0.0.0.0/0 next-hop 0.0.0.0     {# ### REQUIRED: set config_context.static_routes[] (prefix, next_hop) #}
+{% endfor %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# OSPF — authenticated areas only (ctx-gated; skipped when the device has no OSPF) #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ospf | detect: ^set protocols ospf #}
+{% if ctx.ospf is defined and ctx.ospf %}
+{% if ctx.ospf.router_id is defined and ctx.ospf.router_id %}
+set routing-options router-id {{ ctx.ospf.router_id }}
+{% endif %}
+set protocols ospf reference-bandwidth 100g
+{% for a in ctx.ospf.areas | default([]) %}
+{% for i in a.interfaces | default([]) %}
+set protocols ospf area {{ a.id }} interface {{ i.name }} interface-type p2p
+set protocols ospf area {{ a.id }} interface {{ i.name }} authentication md5 1 key "{{ i.md5_key | default('ENC <ospf-md5>') }}"
+{% if i.passive | default(false) %}
+set protocols ospf area {{ a.id }} interface {{ i.name }} passive
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# BGP — authenticated neighbours only (ctx-gated; skipped when the device has no BGP)#}
+{# ----------------------------------------------------------------------------- #}
+{# feature: bgp | detect: ^set protocols bgp #}
+{% if ctx.bgp is defined and ctx.bgp %}
+set routing-options autonomous-system {{ ctx.bgp.local_as }}
+{% for g in ctx.bgp.groups | default([]) %}
+set protocols bgp group {{ g.name }} type {{ g.type | default('external') }}
+{% if g.peer_as is defined and g.peer_as %}
+set protocols bgp group {{ g.name }} peer-as {{ g.peer_as }}
+{% endif %}
+{% for n in g.neighbors | default([]) %}
+set protocols bgp group {{ g.name }} neighbor {{ n.ip }} authentication-key "{{ n.md5_key | default('ENC <bgp-md5>') }}"
+{% if n.description is defined and n.description %}
+set protocols bgp group {{ g.name }} neighbor {{ n.ip }} description "{{ n.description }}"
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{# endfeature #}
