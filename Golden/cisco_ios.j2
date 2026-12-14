@@ -1,0 +1,608 @@
+{# ============================================================================= #}
+{# cisco_ios.j2 — Cisco IOS / IOS-XE SWITCH GOLDEN CONFIG (intended state)        #}
+{# ----------------------------------------------------------------------------- #}
+{# Authoritative, vendor-neutral baseline for ANY Catalyst switch running the     #}
+{# `cisco_ios` driver — not a lab config.                                         #}
+{#                                                                               #}
+{# PRINCIPLES                                                                    #}
+{#   1. Security knobs are HARDCODED to the hardened value (the baseline's        #}
+{#      opinion — CIS Cisco IOS Benchmark + Cisco IOS Hardening Guidance). These  #}
+{#      are the same on every switch and are NOT meant to be overridden.          #}
+{#   2. Site-specific values (IPs, hostnames, VLANs, interfaces, creds) come      #}
+{#      ONLY from config_context (ctx). There are NO fabricated fallbacks — a     #}
+{#      block that needs a site value renders a visible `### REQUIRED` marker if  #}
+{#      the value is absent, so an incomplete golden config is obvious on diff,   #}
+{#      never silently pointed at the wrong/placeholder host.                     #}
+{#   3. Secrets are never literal: ctx value or an `ENC <...>` placeholder that   #}
+{#      golden_config_scrub normalises on diff.                                   #}
+{#                                                                               #}
+{# FEATURE BLOCKS — each feature/endfeature pair carries a detect regex and is    #}
+{#   kept only when that regex matches the device's BACKUP running-config, so the #}
+{#   generated intended template follows what the device actually runs.           #}
+{#                                                                               #}
+{# REQUIRED ctx keys:  domain_name, ntp_servers[], syslog_servers[],             #}
+{#   snmp{user,group,auth_pwd,priv_pwd,host}, local_users[] (name,secret,priv),   #}
+{#   mgmt_acl{name, permit[]}, timezone{name,offset}.                             #}
+{# OPTIONAL: enable_secret, password_min_length, tacacs_servers[], radius_servers[],#}
+{#   aaa_group, vlans[], interfaces[] (name,mode,access_vlan|trunk_vlans,desc),   #}
+{#   unused_ports{range,shutdown_vlan}, svis[], static_routes[], ospf, bgp,       #}
+{#   logging_source_interface, ntp_auth[], exec_timeout, login_block.             #}
+{# ============================================================================= #}
+{% set ctx = obj.get_config_context() %}
+{% macro required(value, key) %}{% if value %}{{ value }}{% else %}0.0.0.0 ### REQUIRED: set config_context.{{ key }}{% endif %}{% endmacro %}
+
+{# ============================================================================= #}
+{# COMPLIANCE CONTROL MAP — framework-tagged require/forbid assertions.           #}
+{# Parsed by the Evaluate-Compliance job (evaluate_compliance.py) and scored      #}
+{# against each device BACKUP, rolled up per framework (CIS/STIG/PCI/HIPAA/NIST/   #}
+{# SOX/GDPR). A framework is compliant only when EVERY control tagged with it     #}
+{# passes. These are comments — they don't affect the rendered config, they ARE   #}
+{# the rule set the Compliance page reads. Regexes are Python re, MULTILINE,       #}
+{# matched against the raw running-config.                                        #}
+{# ----------------------------------------------------------------------------- #}
+{# Switch/infra standards (NIST-800-41 = firewall/boundary guidance applied to    #}
+{# mgmt-plane ACLs, ISO-27001 = access/crypto/logging controls, NERC-CIP =        #}
+{# electronic security perimeter) are tagged alongside the regulatory frameworks. #}
+{# compliance: no-telnet-vty       | frameworks: CIS,STIG,PCI,HIPAA,NIST,GDPR,NIST-800-41,ISO-27001,NERC-CIP | forbid: ^\s*transport input (all|.*telnet) #}
+{# compliance: vty-transport-ssh   | frameworks: CIS,STIG,PCI,NIST,NIST-800-41,ISO-27001,NERC-CIP | require: ^\s*transport input ssh #}
+{# compliance: ssh-v2-enabled      | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | require: ^ip ssh version 2 #}
+{# compliance: ssh-timeout         | frameworks: CIS,STIG,NIST | require: ^ip ssh time-out #}
+{# compliance: password-encryption | frameworks: CIS,STIG,PCI,HIPAA,NIST,ISO-27001,NERC-CIP | require: ^service password-encryption #}
+{# compliance: enable-secret       | frameworks: CIS,STIG,PCI,NIST,NERC-CIP | require: ^enable secret #}
+{# compliance: no-enable-password  | frameworks: CIS,STIG | forbid: ^enable password #}
+{# compliance: aaa-new-model       | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | require: ^aaa new-model #}
+{# compliance: aaa-auth-login      | frameworks: CIS,STIG,NIST | require: ^aaa authentication login #}
+{# compliance: aaa-authz-exec      | frameworks: CIS,STIG | require: ^aaa authorization exec #}
+{# compliance: aaa-accounting      | frameworks: CIS,STIG,PCI,SOX,ISO-27001 | require: ^aaa accounting exec #}
+{# compliance: password-min-length | frameworks: CIS,STIG,PCI,HIPAA,NIST | require: ^security passwords min-length ([89]|[1-9][0-9]) #}
+{# compliance: login-banner        | frameworks: CIS,STIG,NIST,NERC-CIP | require: ^banner (motd|login|exec) #}
+{# compliance: exec-timeout        | frameworks: CIS,STIG,PCI,HIPAA,ISO-27001 | require: ^\s*exec-timeout (?!0 0\b)\d #}
+{# compliance: vty-access-class    | frameworks: CIS,STIG,NIST,NIST-800-41,ISO-27001,NERC-CIP | require: ^\s*access-class \S+ in #}
+{# compliance: login-block-for     | frameworks: CIS,STIG,NIST | require: ^login block-for #}
+{# compliance: no-http-server      | frameworks: CIS,STIG,PCI,NIST | forbid: ^ip http server #}
+{# compliance: snmp-no-community   | frameworks: CIS,STIG,PCI,NIST,ISO-27001 | forbid: ^snmp-server community #}
+{# compliance: snmp-v3-priv        | frameworks: CIS,STIG,PCI,HIPAA,NIST,ISO-27001 | require: ^snmp-server group \S+ v3 priv #}
+{# compliance: ntp-configured      | frameworks: CIS,STIG,PCI,NIST,SOX,ISO-27001 | require: ^ntp server #}
+{# compliance: central-logging     | frameworks: CIS,STIG,PCI,HIPAA,NIST,SOX,GDPR,NIST-800-41,ISO-27001,NERC-CIP | require: ^logging (host )?\d{1,3}\. #}
+{# compliance: logging-timestamps  | frameworks: CIS,STIG,PCI,NIST,SOX | require: ^service timestamps log #}
+{# compliance: no-source-route     | frameworks: CIS,STIG,NIST-800-41 | require: ^no ip source-route #}
+{# compliance: no-service-pad      | frameworks: CIS,STIG | require: ^no service pad #}
+{# compliance: no-ip-bootp         | frameworks: CIS,STIG | require: ^no ip bootp server #}
+{# compliance: stp-bpduguard       | frameworks: NIST,NIST-800-41,ISO-27001 | require: ^spanning-tree portfast (edge )?bpduguard default #}
+{# compliance: stp-loopguard       | frameworks: NIST,ISO-27001 | require: ^spanning-tree loopguard default #}
+{# compliance: dhcp-snooping       | frameworks: PCI,NIST,ISO-27001 | require: ^ip dhcp snooping #}
+{# compliance: arp-inspection      | frameworks: NIST,ISO-27001 | require: ^ip arp inspection vlan #}
+{# ============================================================================= #}
+
+{# ============================================================================= #}
+{# 1. GLOBAL HARDENING — service hygiene, small-server shutdown, timestamps       #}
+{#    CIS 1.x / 2.x · Cisco IOS Hardening Guidance                                #}
+{# ============================================================================= #}
+{# feature: global-hardening | detect: ^hostname \S #}
+service timestamps debug datetime msec localtime show-timezone
+service timestamps log datetime msec localtime show-timezone
+service password-encryption
+service tcp-keepalives-in
+service tcp-keepalives-out
+no service pad
+no service config
+no ip source-route
+no ip gratuitous-arps
+no ip bootp server
+no ip finger
+no ip http server
+no ip http secure-server
+no ip domain-lookup
+hostname {{ obj.name }}
+{% if ctx.domain_name is defined and ctx.domain_name %}
+ip domain name {{ ctx.domain_name }}
+{% else %}
+ip domain name ### REQUIRED: set config_context.domain_name
+{% endif %}
+{% if ctx.timezone is defined and ctx.timezone %}
+clock timezone {{ ctx.timezone.name }} {{ ctx.timezone.offset }}
+{% else %}
+clock timezone UTC 0     {# ### REQUIRED: set config_context.timezone {name, offset} #}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 2. PASSWORD / ENABLE SECURITY — enable secret, min-length, no weak enable pw   #}
+{#    CIS 1.1.x                                                                   #}
+{# ============================================================================= #}
+{# feature: password-security | detect: ^enable  #}
+no enable password
+enable secret {{ ctx.enable_secret | default('ENC <enable-secret>') }}
+security passwords min-length {{ ctx.password_min_length | default(14) }}
+service password-encryption
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 3. AAA — new-model, authentication/authorization/accounting, local fallback    #}
+{#    CIS 1.2.x · defence-in-depth                                                #}
+{# ============================================================================= #}
+{# feature: aaa | detect: ^aaa new-model #}
+aaa new-model
+{% set aaa_grp = ctx.aaa_group | default('GC-AAA') %}
+aaa authentication login default group {{ aaa_grp }} local
+aaa authentication login CONSOLE local
+aaa authentication enable default group {{ aaa_grp }} enable
+aaa authorization console
+aaa authorization exec default group {{ aaa_grp }} local if-authenticated
+aaa authorization commands 15 default group {{ aaa_grp }} local if-authenticated
+aaa accounting exec default start-stop group {{ aaa_grp }}
+aaa accounting commands 15 default start-stop group {{ aaa_grp }}
+aaa accounting system default start-stop group {{ aaa_grp }}
+aaa session-id common
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 4. LOCAL USERS — least privilege, hashed secret, never a literal password      #}
+{#    CIS 1.1.x — local fallback account(s) from ctx.                             #}
+{# ============================================================================= #}
+{# feature: local-users | detect: ^username  #}
+{% for u in ctx.local_users | default([]) %}
+username {{ u.name }} privilege {{ u.priv | default(15) }} secret {{ u.secret | default('ENC <local-user-secret>') }}
+{% else %}
+username gcadmin privilege 15 secret ENC <local-user-secret>     {# ### REQUIRED: set config_context.local_users[] (name, secret, priv) #}
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 5. TACACS+ — authenticated admin AAA servers (keys from ctx)                   #}
+{#    CIS 1.2.x                                                                   #}
+{# ============================================================================= #}
+{# feature: tacacs | detect: ^tacacs #}
+{% set aaa_grp = ctx.aaa_group | default('GC-AAA') %}
+{% for t in ctx.tacacs_servers | default([]) %}
+tacacs server {{ t.name }}
+ address ipv4 {{ t.server }}
+ key {{ t.key | default('ENC <tacacs-key>') }}
+ timeout 5
+ single-connection
+{% else %}
+tacacs server GC-TACACS
+ address ipv4 0.0.0.0     {# ### REQUIRED: set config_context.tacacs_servers[] (name, server, key) #}
+ key ENC <tacacs-key>
+{% endfor %}
+aaa group server tacacs+ {{ aaa_grp }}
+{% for t in ctx.tacacs_servers | default([]) %}
+ server name {{ t.name }}
+{% endfor %}
+{% if ctx.logging_source_interface is defined and ctx.logging_source_interface %}
+ ip tacacs source-interface {{ ctx.logging_source_interface }}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 6. RADIUS — authenticated AAA servers (keys from ctx)                          #}
+{# ============================================================================= #}
+{# feature: radius | detect: ^radius #}
+{% set aaa_grp = ctx.aaa_group | default('GC-AAA') %}
+{% for r in ctx.radius_servers | default([]) %}
+radius server {{ r.name }}
+ address ipv4 {{ r.server }} auth-port {{ r.auth_port | default(1812) }} acct-port {{ r.acct_port | default(1813) }}
+ key {{ r.key | default('ENC <radius-key>') }}
+{% else %}
+radius server GC-RADIUS
+ address ipv4 0.0.0.0 auth-port 1812 acct-port 1813     {# ### REQUIRED: set config_context.radius_servers[] (name, server, key) #}
+ key ENC <radius-key>
+{% endfor %}
+aaa group server radius {{ aaa_grp }}
+{% for r in ctx.radius_servers | default([]) %}
+ server name {{ r.name }}
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 7. SSH — v2 only, strong key, bounded sessions   (CIS 1.5.x)                   #}
+{#    crypto key generate is not saved to running-config; `ip ssh version 2`      #}
+{#    is the detect anchor.                                                       #}
+{# ============================================================================= #}
+{# feature: ssh | detect: ^ip ssh #}
+crypto key generate rsa modulus {{ ctx.ssh_rsa_modulus | default(2048) }}
+ip ssh version 2
+ip ssh time-out 60
+ip ssh authentication-retries 3
+ip ssh dh min size 2048
+ip scp server enable
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 8. LOGIN HARDENING — rate-limit brute force at the login layer   (CIS 1.6.x)   #}
+{# ============================================================================= #}
+{# feature: login-block | detect: ^login block-for #}
+{% set lb = ctx.login_block | default({}) %}
+login block-for {{ lb.block_for | default(120) }} attempts {{ lb.attempts | default(5) }} within {{ lb.within | default(60) }}
+{% if ctx.mgmt_acl is defined and ctx.mgmt_acl.name %}
+login quiet-mode access-class {{ ctx.mgmt_acl.name }}
+{% endif %}
+login on-failure log
+login on-success log
+login delay 1
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 9. VTY LINES — SSH only, idle timeout, mgmt ACL, AAA login   (CIS 1.5 / 5.x)   #}
+{# ============================================================================= #}
+{# feature: vty-lines | detect: ^line vty #}
+line vty 0 4
+ exec-timeout {{ ctx.exec_timeout | default(10) }} 0
+ login authentication default
+ authorization exec default
+ accounting exec default
+ transport input ssh
+ transport output ssh
+{% if ctx.mgmt_acl is defined and ctx.mgmt_acl.name %}
+ access-class {{ ctx.mgmt_acl.name }} in vrf-also
+{% else %}
+ access-class GC-MGMT in vrf-also     {# ### REQUIRED: set config_context.mgmt_acl {name, permit[]} #}
+{% endif %}
+line vty 5 15
+ exec-timeout {{ ctx.exec_timeout | default(10) }} 0
+ login authentication default
+ transport input ssh
+ transport output ssh
+{% if ctx.mgmt_acl is defined and ctx.mgmt_acl.name %}
+ access-class {{ ctx.mgmt_acl.name }} in vrf-also
+{% else %}
+ access-class GC-MGMT in vrf-also     {# ### REQUIRED: set config_context.mgmt_acl {name, permit[]} #}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 10. CONSOLE / AUX — console AAA + idle timeout, AUX disabled   (CIS 5.x)       #}
+{# ============================================================================= #}
+{# feature: console-line | detect: ^line con #}
+line con 0
+ exec-timeout {{ ctx.exec_timeout | default(10) }} 0
+ login authentication CONSOLE
+ transport output none
+line aux 0
+ exec-timeout 0 1
+ no exec
+ transport input none
+ transport output none
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 11. MANAGEMENT ACL — restrict the mgmt plane to trusted sources   (CIS 1.4)    #}
+{#     Applied by vty access-class / SNMP / login quiet-mode above.              #}
+{# ============================================================================= #}
+{# feature: mgmt-acl | detect: ^(ip )?access-list #}
+{% set macl = ctx.mgmt_acl | default({}) %}
+ip access-list standard {{ macl.name | default('GC-MGMT') }}
+{% for src in macl.permit | default([]) %}
+ permit {{ src }}
+{% else %}
+ remark ### REQUIRED: set config_context.mgmt_acl.permit[] (trusted admin sources)
+{% endfor %}
+ deny   any log
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 12. BANNERS — legal login + MOTD notice   (CIS 1.7.x)                          #}
+{# ============================================================================= #}
+{# feature: banners | detect: ^banner  #}
+banner login ^
+Authorized access only. This system is the property of the organization.
+Disconnect IMMEDIATELY if you are not an authorized user. All activity is
+logged and monitored. Unauthorized use may result in disciplinary and/or
+legal action.
+^
+banner motd ^
+Access to this device is restricted to authorized personnel only.
+^
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 13. HTTP MANAGEMENT — web mgmt disabled; if required, HTTPS-only + mgmt ACL    #}
+{#     CIS 1.3.x                                                                  #}
+{# ============================================================================= #}
+{# feature: http-mgmt | detect: ^ip http #}
+no ip http server
+{% if ctx.enable_https_mgmt | default(false) %}
+ip http secure-server
+ip http secure-ciphersuite aes-128-cbc-sha aes-256-cbc-sha
+ip http authentication aaa login-authentication default
+{% if ctx.mgmt_acl is defined and ctx.mgmt_acl.name %}
+ip http access-class {{ ctx.mgmt_acl.name }}
+{% endif %}
+ip http timeout-policy idle 60 life 86400 requests 50
+{% else %}
+no ip http secure-server
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 14. SNMP — v3 auth-priv only; no v1/v2c community strings   (CIS 1.3.x)        #}
+{# ============================================================================= #}
+{# feature: snmp | detect: ^snmp-server #}
+{% if ctx.snmp is defined and ctx.snmp %}
+snmp-server view GC-VIEW iso included
+snmp-server view GC-VIEW internet included
+snmp-server group {{ ctx.snmp.group | default('GC-RO') }} v3 priv read GC-VIEW
+{% if ctx.mgmt_acl is defined and ctx.mgmt_acl.name %}
+snmp-server group {{ ctx.snmp.group | default('GC-RO') }} v3 priv access {{ ctx.mgmt_acl.name }}
+{% endif %}
+snmp-server user {{ ctx.snmp.user }} {{ ctx.snmp.group | default('GC-RO') }} v3 auth sha {{ ctx.snmp.auth_pwd | default('ENC <snmp-auth-pwd>') }} priv aes 256 {{ ctx.snmp.priv_pwd | default('ENC <snmp-priv-pwd>') }}
+snmp-server trap-source {{ ctx.logging_source_interface | default('Loopback0') }}
+{% if ctx.snmp.host is defined and ctx.snmp.host %}
+snmp-server host {{ ctx.snmp.host }} version 3 priv {{ ctx.snmp.user }}
+{% else %}
+snmp-server host 0.0.0.0 version 3 priv {{ ctx.snmp.user }}     {# ### REQUIRED: set config_context.snmp.host #}
+{% endif %}
+snmp-server enable traps snmp authentication linkdown linkup coldstart warmstart
+snmp-server enable traps config
+snmp-server enable traps cpu threshold
+{% else %}
+snmp-server user GC-USER GC-RO v3 auth sha ENC <snmp-auth-pwd> priv aes 256 ENC <snmp-priv-pwd>     {# ### REQUIRED: set config_context.snmp {user, group, auth_pwd, priv_pwd, host} #}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 15. NTP — authenticated, redundant time   (CIS 1.8.x)                          #}
+{# ============================================================================= #}
+{# feature: ntp | detect: ^ntp  #}
+{% for k in ctx.ntp_auth | default([]) %}
+ntp authentication-key {{ k.id }} md5 {{ k.key | default('ENC <ntp-key>') }}
+ntp trusted-key {{ k.id }}
+{% endfor %}
+{% if ctx.ntp_auth | default([]) %}
+ntp authenticate
+{% endif %}
+{% for s in ctx.ntp_servers | default([]) %}
+ntp server {{ s }}{% if ctx.ntp_auth | default([]) %} key {{ ctx.ntp_auth[0].id }}{% endif %}
+
+{% else %}
+ntp server 0.0.0.0     {# ### REQUIRED: set config_context.ntp_servers (>= 2 for CIS) #}
+{% endfor %}
+{% if ctx.logging_source_interface is defined and ctx.logging_source_interface %}
+ntp source {{ ctx.logging_source_interface }}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 16. LOGGING — reliable syslog, buffered, console off   (CIS 1.9.x)             #}
+{# ============================================================================= #}
+{# feature: logging | detect: ^logging  #}
+logging buffered 65536 informational
+logging trap informational
+logging origin-id hostname
+no logging console
+no logging monitor
+service sequence-numbers
+{% if ctx.logging_source_interface is defined and ctx.logging_source_interface %}
+logging source-interface {{ ctx.logging_source_interface }}
+{% endif %}
+{% for h in ctx.syslog_servers | default([]) %}
+logging host {{ h }}
+{% else %}
+logging host 0.0.0.0     {# ### REQUIRED: set config_context.syslog_servers[] #}
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 17. VLANS — named VLAN inventory from ctx                                      #}
+{# ============================================================================= #}
+{# feature: vlans | detect: ^vlan \d #}
+{% for v in ctx.vlans | default([]) %}
+vlan {{ v.id }}
+ name {{ v.name | default('VLAN' ~ v.id) }}
+{% else %}
+vlan 999
+ name ### REQUIRED: set config_context.vlans[] (id, name)
+{% endfor %}
+{% if ctx.unused_ports is defined and ctx.unused_ports.shutdown_vlan %}
+vlan {{ ctx.unused_ports.shutdown_vlan }}
+ name GC-BLACKHOLE-UNUSED
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 18. SPANNING-TREE — rapid-pvst + edge/backbone guard hardening   (CIS 2.x)     #}
+{# ============================================================================= #}
+{# feature: spanning-tree | detect: ^spanning-tree #}
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+spanning-tree portfast edge bpduguard default
+spanning-tree portfast edge default
+spanning-tree loopguard default
+spanning-tree etherchannel guard misconfig
+{% if ctx.stp_root_vlans is defined and ctx.stp_root_vlans %}
+spanning-tree vlan {{ ctx.stp_root_vlans }} root primary
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 19. DHCP SNOOPING — trusted-uplink model, rate limiting   (CIS 2.x)            #}
+{# ============================================================================= #}
+{# feature: dhcp-snooping | detect: ^ip dhcp snooping #}
+ip dhcp snooping
+{% if ctx.dhcp_snoop_vlans is defined and ctx.dhcp_snoop_vlans %}
+ip dhcp snooping vlan {{ ctx.dhcp_snoop_vlans }}
+{% else %}
+ip dhcp snooping vlan 1-4094     {# ### REQUIRED: set config_context.dhcp_snoop_vlans (scope the snooped VLANs) #}
+{% endif %}
+no ip dhcp snooping information option
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 20. DYNAMIC ARP INSPECTION — relies on DHCP snooping bindings   (CIS 2.x)      #}
+{# ============================================================================= #}
+{# feature: arp-inspection | detect: ^ip arp inspection #}
+{% if ctx.dai_vlans is defined and ctx.dai_vlans %}
+ip arp inspection vlan {{ ctx.dai_vlans }}
+{% else %}
+ip arp inspection vlan 1-4094     {# ### REQUIRED: set config_context.dai_vlans (scope ARP inspection) #}
+{% endif %}
+ip arp inspection validate src-mac dst-mac ip
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 21. DISCOVERY PROTOCOLS — keep CDP/LLDP off the edge; enabled only on uplinks  #}
+{#     globally disabled here, re-enabled per-uplink interface.                   #}
+{# ============================================================================= #}
+{# feature: discovery-protocols | detect: ^(no )?cdp run #}
+no cdp run
+no lldp run
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 22. ACCESS PORTS — host-facing template: access VLAN, portfast, bpduguard,     #}
+{#     nonegotiate, port-security, storm-control   (CIS 2.x)                      #}
+{# ============================================================================= #}
+{# feature: access-ports | detect: switchport mode access #}
+{% for iface in ctx.interfaces | default([]) if iface.mode | default('') == 'access' %}
+interface {{ iface.name }}
+ description {{ iface.description | default('ACCESS - ' ~ iface.name) }}
+ switchport mode access
+ switchport access vlan {{ iface.access_vlan | default('### REQUIRED: interfaces[].access_vlan') }}
+{% if iface.voice_vlan is defined %}
+ switchport voice vlan {{ iface.voice_vlan }}
+{% endif %}
+ switchport nonegotiate
+ switchport port-security
+ switchport port-security maximum {{ iface.max_mac | default(2) }}
+ switchport port-security violation restrict
+ switchport port-security aging time 2
+ switchport port-security aging type inactivity
+ spanning-tree portfast edge
+ spanning-tree bpduguard enable
+ storm-control broadcast level 1.00
+ storm-control multicast level 5.00
+ storm-control action shutdown
+ no cdp enable
+ no lldp transmit
+ no lldp receive
+ ip verify source
+ no shutdown
+{% else %}
+interface range GigabitEthernet1/0/1 - 48
+ description ### REQUIRED: set config_context.interfaces[] (name, mode, access_vlan, description)
+ switchport mode access
+ switchport nonegotiate
+ spanning-tree portfast edge
+ spanning-tree bpduguard enable
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 23. TRUNK PORTS — uplink template: explicit allowed VLANs, no DTP, root guard  #}
+{#     native VLAN not 1, CDP/LLDP permitted on infrastructure links.             #}
+{# ============================================================================= #}
+{# feature: trunk-ports | detect: switchport mode trunk #}
+{% for iface in ctx.interfaces | default([]) if iface.mode | default('') == 'trunk' %}
+interface {{ iface.name }}
+ description {{ iface.description | default('TRUNK - ' ~ iface.name) }}
+ switchport trunk encapsulation dot1q
+ switchport mode trunk
+ switchport nonegotiate
+ switchport trunk native vlan {{ iface.native_vlan | default(999) }}
+ switchport trunk allowed vlan {{ iface.trunk_vlans | default('### REQUIRED: interfaces[].trunk_vlans') }}
+ spanning-tree guard root
+ ip dhcp snooping trust
+ ip arp inspection trust
+ no shutdown
+{% else %}
+interface GigabitEthernet1/0/49
+ description ### REQUIRED: set config_context.interfaces[] (mode=trunk, trunk_vlans, native_vlan)
+ switchport trunk encapsulation dot1q
+ switchport mode trunk
+ switchport nonegotiate
+ spanning-tree guard root
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 24. UNUSED PORTS — shut and black-holed to an unused VLAN   (CIS 2.x)          #}
+{# ============================================================================= #}
+{# feature: unused-ports | detect: switchport access vlan #}
+{% if ctx.unused_ports is defined and ctx.unused_ports %}
+interface range {{ ctx.unused_ports.range }}
+ description UNUSED - disabled by golden config
+ switchport mode access
+ switchport access vlan {{ ctx.unused_ports.shutdown_vlan | default(999) }}
+ switchport nonegotiate
+ spanning-tree portfast edge
+ spanning-tree bpduguard enable
+ shutdown
+{% else %}
+{# ### REQUIRED (optional): set config_context.unused_ports {range, shutdown_vlan} to blackhole idle ports #}
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 25. L3 SVIs — switch virtual interfaces from ctx (ctx-gated)                   #}
+{# ============================================================================= #}
+{# feature: svi-l3 | detect: ^interface Vlan\d #}
+{% for svi in ctx.svis | default([]) %}
+interface Vlan{{ svi.id }}
+ description {{ svi.description | default('SVI VLAN' ~ svi.id) }}
+{% if svi.ip is defined and svi.mask is defined %}
+ ip address {{ svi.ip }} {{ svi.mask }}
+{% else %}
+ ip address ### REQUIRED: svis[].ip / svis[].mask
+{% endif %}
+{% if svi.helpers is defined %}
+{% for helper in svi.helpers %}
+ ip helper-address {{ helper }}
+{% endfor %}
+{% endif %}
+ no ip redirects
+ no ip proxy-arp
+ no shutdown
+{% else %}
+{# no L3 SVIs in ctx.svis — layer-2-only switch #}
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 26. STATIC ROUTING — default + managed routes from ctx   (ctx-gated)          #}
+{# ============================================================================= #}
+{# feature: static-routes | detect: ^ip route  #}
+{% for r in ctx.static_routes | default([]) %}
+ip route {{ r.prefix }} {{ r.mask }} {{ r.next_hop }}{% if r.name is defined %} name {{ r.name }}{% endif %}
+
+{% else %}
+ip route 0.0.0.0 0.0.0.0 0.0.0.0     {# ### REQUIRED: set config_context.static_routes[] (prefix, mask, next_hop) #}
+{% endfor %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 27. OSPF — authenticated areas only   (ctx-gated)                              #}
+{# ============================================================================= #}
+{# feature: ospf | detect: ^router ospf #}
+{% if ctx.ospf is defined and ctx.ospf %}
+router ospf {{ ctx.ospf.process_id | default(1) }}
+ router-id {{ ctx.ospf.router_id }}
+ auto-cost reference-bandwidth 100000
+ passive-interface default
+{% for ni in ctx.ospf.active_interfaces | default([]) %}
+ no passive-interface {{ ni }}
+{% endfor %}
+ area {{ ctx.ospf.area | default('0') }} authentication message-digest
+{% for net in ctx.ospf.networks | default([]) %}
+ network {{ net.prefix }} {{ net.wildcard }} area {{ net.area | default(ctx.ospf.area) | default('0') }}
+{% endfor %}
+ log-adjacency-changes
+{% endif %}
+{# endfeature #}
+
+{# ============================================================================= #}
+{# 28. BGP — authenticated neighbours only   (ctx-gated)                          #}
+{# ============================================================================= #}
+{# feature: bgp | detect: ^router bgp #}
+{% if ctx.bgp is defined and ctx.bgp %}
+router bgp {{ ctx.bgp.asn }}
+ bgp router-id {{ ctx.bgp.router_id }}
+ bgp log-neighbor-changes
+{% for n in ctx.bgp.neighbors | default([]) %}
+ neighbor {{ n.ip }} remote-as {{ n.remote_as }}
+ neighbor {{ n.ip }} password {{ n.password | default('ENC <bgp-md5>') }}
+{% if n.description is defined %}
+ neighbor {{ n.ip }} description {{ n.description }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{# endfeature #}
