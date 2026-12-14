@@ -3,6 +3,18 @@
 {# ----------------------------------------------------------------------------- #}
 {# Authoritative, vendor-neutral baseline for ANY FortiGate — not a lab config.  #}
 {#                                                                               #}
+{# STRUCTURE (read before editing)                                               #}
+{#   * PREAMBLE (everything above the first feature marker) is ALWAYS emitted:    #}
+{#     the hardened baseline every FortiGate must carry (global hardening,         #}
+{#     password-policy, admins, DNS, NTP, SNMPv3, central syslog, interfaces,      #}
+{#     UTM profiles). Do NOT move these into feature blocks.                       #}
+{#   * FEATURE BLOCKS (a feature marker, config, then an endfeature marker, each   #}
+{#     marker carrying a detect regex) are OPTIONAL sections kept only when the    #}
+{#     device BACKUP running-config matches the detect regex — so a device-scoped  #}
+{#     intended config is rendered, not a static dump. Anything placed BETWEEN     #}
+{#     two feature blocks (outside both) is discarded by the generator, so every   #}
+{#     always-on section lives in the preamble above.                             #}
+{#                                                                               #}
 {# PRINCIPLES                                                                    #}
 {#   1. Security knobs are HARDCODED to the hardened value (the baseline's        #}
 {#      opinion — CIS FortiGate Benchmark + Fortinet Hardening Guide). These are  #}
@@ -61,6 +73,10 @@
 {# compliance: antivirus-inspect   | frameworks: PCI,HIPAA,NIST,NIST-800-41    | require: set av-profile #}
 {# compliance: ips-inspect         | frameworks: PCI,NIST,NIST-800-41          | require: set ips-sensor #}
 {# compliance: ha-configured       | frameworks: SOX,NIST                      | require: config system ha #}
+{# ============================================================================= #}
+
+{# ============================================================================= #}
+{# PREAMBLE / ALWAYS-ON BASELINE (sections 1-10) — emitted for every FortiGate.   #}
 {# ============================================================================= #}
 
 {# ============================================================================= #}
@@ -134,57 +150,7 @@ config system password-policy
 end
 
 {# ============================================================================= #}
-{# 3. REMOTE ADMIN AUTH — RADIUS / TACACS+ / LDAP   (CIS 4.x, defence-in-depth)   #}
-{# ============================================================================= #}
-{% if ctx.radius_servers | default([]) %}
-config user radius
-{% for r in ctx.radius_servers %}
-    edit "{{ r.name }}"
-        set server "{{ r.server }}"
-        set secret {{ r.secret | default('ENC <radius-secret>') }}
-        set auth-type auto
-    next
-{% endfor %}
-end
-{% endif %}
-{% if ctx.tacacs_servers | default([]) %}
-config user tacacs+
-{% for t in ctx.tacacs_servers %}
-    edit "{{ t.name }}"
-        set server "{{ t.server }}"
-        set key {{ t.key | default('ENC <tacacs-key>') }}
-        set authorization enable
-    next
-{% endfor %}
-end
-{% endif %}
-{% if ctx.ldap_servers | default([]) %}
-config user ldap
-{% for l in ctx.ldap_servers %}
-    edit "{{ l.name }}"
-        set server "{{ l.server }}"
-        set cnid "{{ l.cnid | default('cn') }}"
-        set dn "{{ l.dn }}"
-        set type regular
-        set username "{{ l.bind_dn }}"
-        set password {{ l.bind_pwd | default('ENC <ldap-bind-pwd>') }}
-        set secure ldaps
-        set port 636
-    next
-{% endfor %}
-end
-{% endif %}
-{% if ctx.admin_auth_group is defined and (ctx.radius_servers or ctx.tacacs_servers or ctx.ldap_servers) %}
-config user group
-    edit "{{ ctx.admin_auth_group }}"
-        set member {% for s in (ctx.radius_servers | default([])) + (ctx.tacacs_servers | default([])) + (ctx.ldap_servers | default([])) %}"{{ s.name }}" {% endfor %}
-
-    next
-end
-{% endif %}
-
-{# ============================================================================= #}
-{# 4. ADMINISTRATORS — least privilege, trusted hosts, MFA   (CIS 4.1, 4.4)       #}
+{# 3. ADMINISTRATORS — least privilege, trusted hosts, MFA   (CIS 4.1, 4.4)       #}
 {#    Every admin MUST have a trusthost. If ctx omits it we emit a REQUIRED       #}
 {#    marker rather than defaulting to 0.0.0.0/0 (which would be CR-19).          #}
 {# ============================================================================= #}
@@ -231,35 +197,7 @@ end
 {% endif %}
 
 {# ============================================================================= #}
-{# 5. LOCAL-IN POLICY — restrict the mgmt plane to trusted sources (defence)      #}
-{# ============================================================================= #}
-{% if ctx.admin_local_in | default([]) %}
-config firewall local-in-policy
-{% for li in ctx.admin_local_in %}
-    edit {{ loop.index }}
-        set intf "{{ li.intf }}"
-        set srcaddr "{{ li.srcaddr }}"
-        set dstaddr "all"
-        set service {{ li.service | default('HTTPS SSH SNMP') }}
-        set action accept
-        set schedule "always"
-        set comments "Trusted admin source"
-    next
-    edit {{ (ctx.admin_local_in | length) + loop.index }}
-        set intf "{{ li.intf }}"
-        set srcaddr "all"
-        set dstaddr "all"
-        set service {{ li.service | default('HTTPS SSH SNMP') }}
-        set action deny
-        set schedule "always"
-        set comments "Deny management from untrusted sources"
-    next
-{% endfor %}
-end
-{% endif %}
-
-{# ============================================================================= #}
-{# 6. DNS — redundant resolvers (CIS 1.1)                                         #}
+{# 4. DNS — redundant resolvers (CIS 1.1)                                         #}
 {# ============================================================================= #}
 config system dns
     set primary {{ required(ctx.dns_servers[0] if ctx.dns_servers | default([]) else '', 'dns_servers[0]') }}
@@ -270,7 +208,7 @@ config system dns
 end
 
 {# ============================================================================= #}
-{# 7. NTP — authenticated, redundant time   (CIS 1.x)                             #}
+{# 5. NTP — authenticated, redundant time   (CIS 1.x)                             #}
 {# ============================================================================= #}
 config system ntp
     set ntpsync enable
@@ -290,7 +228,7 @@ config system ntp
 end
 
 {# ============================================================================= #}
-{# 8. SNMP — v3 only (auth-priv). No v1/v2c community.   (CIS 3.x)                #}
+{# 6. SNMP — v3 only (auth-priv). No v1/v2c community.   (CIS 3.x)                #}
 {# ============================================================================= #}
 config system snmp sysinfo
     set status enable
@@ -314,7 +252,8 @@ end
 {% endif %}
 
 {# ============================================================================= #}
-{# 9. LOGGING — reliable syslog, event logging, optional FortiAnalyzer   (CIS 6)  #}
+{# 7. LOGGING — reliable syslog, event logging   (CIS 6)                          #}
+{#    FortiAnalyzer is optional and wrapped as a feature block below.             #}
 {# ============================================================================= #}
 {% if ctx.syslog is defined and ctx.syslog %}
 config log syslogd setting
@@ -349,17 +288,9 @@ config log eventfilter
     set router enable
     set ha enable
 end
-{% if ctx.fortianalyzer is defined and ctx.fortianalyzer %}
-config log fortianalyzer setting
-    set status enable
-    set server "{{ ctx.fortianalyzer.server | default(ctx.fortianalyzer) }}"
-    set upload-option realtime
-    set reliable enable
-end
-{% endif %}
 
 {# ============================================================================= #}
-{# 10. INTERFACES — every iface described; WAN exposes NO management   (CIS 1.3)  #}
+{# 8. INTERFACES — every iface described; WAN exposes NO management   (CIS 1.3)   #}
 {# ============================================================================= #}
 config system interface
 {% for iface in ctx.interfaces | default([]) %}
@@ -385,27 +316,8 @@ config system interface
 end
 
 {# ============================================================================= #}
-{# 11. ADDRESS / SERVICE OBJECTS — policies reference names, not bare 'all'       #}
-{# ============================================================================= #}
-{% if ctx.addresses | default([]) %}
-config firewall address
-{% for a in ctx.addresses %}
-    edit "{{ a.name }}"
-{% if a.subnet is defined %}
-        set subnet {{ a.subnet }}
-{% elif a.fqdn is defined %}
-        set type fqdn
-        set fqdn "{{ a.fqdn }}"
-{% endif %}
-        set comment "{{ a.comment | default('') }}"
-    next
-{% endfor %}
-end
-{% endif %}
-
-{# ============================================================================= #}
-{# 12. UTM SECURITY PROFILES — AV / IPS / Webfilter / AppCtrl / DNS / SSL deep    #}
-{#     (CIS 7.x) — applied by accept policies below.                              #}
+{# 9. UTM SECURITY PROFILES — AV / IPS / Webfilter / AppCtrl / DNS / SSL deep     #}
+{#     (CIS 7.x) — the hardened baseline every policy applies; always-on.         #}
 {# ============================================================================= #}
 {% if ctx.enable_utm | default(true) %}
 config antivirus profile
@@ -473,8 +385,132 @@ end
 {% endif %}
 
 {# ============================================================================= #}
-{# 13. STATIC ROUTING — redundant defaults + comment on every route   (MR-55/56)  #}
+{# OPTIONAL FEATURE BLOCKS — kept only when the device BACKUP matches `detect`.   #}
+{# detect regexes are anchored to real FortiOS running-config lines; a device     #}
+{# that does not use the feature will not match and the block is dropped.         #}
 {# ============================================================================= #}
+
+{# ----------------------------------------------------------------------------- #}
+{# REMOTE ADMIN AUTH — RADIUS / TACACS+ / LDAP   (CIS 4.x, defence-in-depth)      #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: remote-auth | detect: ^config user radius$\n\s+edit  #}
+{% if ctx.radius_servers | default([]) %}
+config user radius
+{% for r in ctx.radius_servers %}
+    edit "{{ r.name }}"
+        set server "{{ r.server }}"
+        set secret {{ r.secret | default('ENC <radius-secret>') }}
+        set auth-type auto
+    next
+{% endfor %}
+end
+{% endif %}
+{% if ctx.tacacs_servers | default([]) %}
+config user tacacs+
+{% for t in ctx.tacacs_servers %}
+    edit "{{ t.name }}"
+        set server "{{ t.server }}"
+        set key {{ t.key | default('ENC <tacacs-key>') }}
+        set authorization enable
+    next
+{% endfor %}
+end
+{% endif %}
+{% if ctx.ldap_servers | default([]) %}
+config user ldap
+{% for l in ctx.ldap_servers %}
+    edit "{{ l.name }}"
+        set server "{{ l.server }}"
+        set cnid "{{ l.cnid | default('cn') }}"
+        set dn "{{ l.dn }}"
+        set type regular
+        set username "{{ l.bind_dn }}"
+        set password {{ l.bind_pwd | default('ENC <ldap-bind-pwd>') }}
+        set secure ldaps
+        set port 636
+    next
+{% endfor %}
+end
+{% endif %}
+{% if ctx.admin_auth_group is defined and (ctx.radius_servers or ctx.tacacs_servers or ctx.ldap_servers) %}
+config user group
+    edit "{{ ctx.admin_auth_group }}"
+        set member {% for s in (ctx.radius_servers | default([])) + (ctx.tacacs_servers | default([])) + (ctx.ldap_servers | default([])) %}"{{ s.name }}" {% endfor %}
+
+    next
+end
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# LOCAL-IN POLICY — restrict the mgmt plane to trusted sources (defence)         #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: local-in-policy | detect: ^config firewall local-in-policy$\n\s+edit  #}
+{% if ctx.admin_local_in | default([]) %}
+config firewall local-in-policy
+{% for li in ctx.admin_local_in %}
+    edit {{ loop.index }}
+        set intf "{{ li.intf }}"
+        set srcaddr "{{ li.srcaddr }}"
+        set dstaddr "all"
+        set service {{ li.service | default('HTTPS SSH SNMP') }}
+        set action accept
+        set schedule "always"
+        set comments "Trusted admin source"
+    next
+    edit {{ (ctx.admin_local_in | length) + loop.index }}
+        set intf "{{ li.intf }}"
+        set srcaddr "all"
+        set dstaddr "all"
+        set service {{ li.service | default('HTTPS SSH SNMP') }}
+        set action deny
+        set schedule "always"
+        set comments "Deny management from untrusted sources"
+    next
+{% endfor %}
+end
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# FortiAnalyzer — optional off-box log archival                                  #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: fortianalyzer | detect: ^config log fortianalyzer setting$\n\s+set status enable #}
+{% if ctx.fortianalyzer is defined and ctx.fortianalyzer %}
+config log fortianalyzer setting
+    set status enable
+    set server "{{ ctx.fortianalyzer.server | default(ctx.fortianalyzer) }}"
+    set upload-option realtime
+    set reliable enable
+end
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# ADDRESS OBJECTS — policies reference names, not bare 'all'                     #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: firewall-address | detect: ^config firewall address$\n\s+edit  #}
+{% if ctx.addresses | default([]) %}
+config firewall address
+{% for a in ctx.addresses %}
+    edit "{{ a.name }}"
+{% if a.subnet is defined %}
+        set subnet {{ a.subnet }}
+{% elif a.fqdn is defined %}
+        set type fqdn
+        set fqdn "{{ a.fqdn }}"
+{% endif %}
+        set comment "{{ a.comment | default('') }}"
+    next
+{% endfor %}
+end
+{% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# STATIC ROUTING — redundant defaults + comment on every route   (MR-55/56)      #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: static-routes | detect: ^config router static$\n\s+edit  #}
 config router static
 {% for route in ctx.static_routes | default([]) %}
     edit {{ loop.index }}
@@ -491,10 +527,12 @@ config router static
     next
 {% endfor %}
 end
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 14. DYNAMIC ROUTING — authenticated neighbours only   (HR-43)                  #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# OSPF — authenticated neighbours only   (HR-43)                                 #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ospf | detect: config router ospf\n(?:[^\n]*\n){1,40}?    set router-id (?!0\.0\.0\.0)\d #}
 {% if ctx.ospf is defined and ctx.ospf %}
 config router ospf
     set router-id {{ ctx.ospf.router_id }}
@@ -513,6 +551,12 @@ config router ospf
     end
 end
 {% endif %}
+{# endfeature #}
+
+{# ----------------------------------------------------------------------------- #}
+{# BGP — authenticated neighbours only   (HR-43)                                  #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: bgp | detect: ^\s+set as [1-9] #}
 {% if ctx.bgp is defined and ctx.bgp %}
 config router bgp
     set as {{ ctx.bgp.as }}
@@ -527,11 +571,13 @@ config router bgp
     end
 end
 {% endif %}
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 15. FIREWALL POLICY — named objects, UTM + deep inspection, log all, comments  #}
+{# ----------------------------------------------------------------------------- #}
+{# FIREWALL POLICY — named objects, UTM + deep inspection, log all, comments      #}
 {#     Deny-by-default is implicit on FortiOS; only explicit allows are defined.  #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: firewall-policy | detect: ^config firewall policy$\n\s+edit \d #}
 config firewall policy
 {% for policy in ctx.firewall_policies | default([]) %}
     edit {{ policy.id }}
@@ -566,10 +612,12 @@ config firewall policy
     next
 {% endfor %}
 end
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 16. DoS POLICY — volumetric/anomaly protection on edge interfaces             #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# DoS POLICY — volumetric/anomaly protection on edge interfaces                  #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: dos-policy | detect: ^config firewall DoS-policy$\n\s+edit  #}
 {% for dos in ctx.dos_policies | default([]) %}
 config firewall DoS-policy
     edit {{ loop.index }}
@@ -592,10 +640,12 @@ config firewall DoS-policy
     next
 end
 {% endfor %}
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 17. IPsec VPN — IKEv2, strong proposals                                        #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# IPsec VPN — IKEv2, strong proposals                                            #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ipsec-vpn | detect: ^config vpn ipsec phase1-interface$\n\s+edit  #}
 {% for vpn in ctx.ipsec_tunnels | default([]) %}
 config vpn ipsec phase1-interface
     edit "{{ vpn.name }}"
@@ -617,10 +667,12 @@ config vpn ipsec phase2-interface
     next
 end
 {% endfor %}
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 18. SSL-VPN — bounded, TLS 1.2+, dedicated cert   (MR-32)                      #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# SSL-VPN — bounded, TLS 1.2+, dedicated cert   (MR-32)                          #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ssl-vpn | detect: ^config vpn ssl settings$\n\s+set status enable #}
 {% if ctx.sslvpn is defined and ctx.sslvpn %}
 config vpn ssl settings
     set idle-timeout {{ ctx.sslvpn.idle_timeout | default(300) }}
@@ -634,10 +686,12 @@ config vpn ssl settings
     set source-interface "{{ ctx.sslvpn.source_interface | default('wan1') }}"
 end
 {% endif %}
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 19. HIGH AVAILABILITY — monitored interfaces required   (HR-50)               #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# HIGH AVAILABILITY — monitored interfaces required   (HR-50)                    #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: ha | detect: ^\s+set mode a-p\b #}
 {% if ctx.ha is defined and ctx.ha %}
 config system ha
     set mode {{ ctx.ha.mode | default('a-p') }}
@@ -650,10 +704,12 @@ config system ha
     set monitor {{ ctx.ha.monitor_interfaces | default('"wan1"') }}
 end
 {% endif %}
+{# endfeature #}
 
-{# ============================================================================= #}
-{# 20. FortiGuard / central management                                           #}
-{# ============================================================================= #}
+{# ----------------------------------------------------------------------------- #}
+{# FortiGuard / central management                                               #}
+{# ----------------------------------------------------------------------------- #}
+{# feature: fortiguard | detect: ^config system fortiguard$ #}
 {% if ctx.fortiguard is defined and ctx.fortiguard %}
 config system fortiguard
     set protocol https
@@ -662,3 +718,4 @@ config system fortiguard
     set fortiguard-anycast enable
 end
 {% endif %}
+{# endfeature #}
